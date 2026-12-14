@@ -1,0 +1,3 @@
+[submodule "external/cloudmodel"]
+	path = external/cloudmodel
+	url = https://github.com/Diegoolei/cloudmodel.git

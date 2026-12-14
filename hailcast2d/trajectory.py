@@ -194,7 +194,7 @@ def _simulate_coupled(
         "v0": 0.0, "t_max": 3600.0, "dt": 0.1,
         "rho_init": 500.0, "rho_ice": 900.0, "rho_water": 1000.0,
         "alpha_rim": 0.06, "v_scale": 12.0, "beta_melt": 2e-3,
-        "tau_base": 800.0, "p_min": 0.02, "p_max": 0.9,
+        "tau_base": 800.0, "p_min": 0.0, "p_max": 0.9,
         "C_d": 0.5, "g": 9.81, "k_wind": 1e-4,
         "k_melt": 5e-6, "h_conv": 30.0, "c_h": 2100.0,
         "tau_updraft": 900.0,
@@ -208,58 +208,53 @@ def _simulate_coupled(
     if dt <= 0.0 or t_max <= 0.0 or max_substep_s <= 0.0:
         raise ValueError("dt, t_max y max_horizontal_substep_s deben ser positivos.")
     eps, mu, L_f = 1e-12, 1.8e-5, 3.34e5
-    m_scale, C_lift, erosion_factor = 1e-4, 0.2, 0.25
-    rho_ice, rho_water = pms["rho_ice"], pms["rho_water"]
-    m0 = (4.0/3.0) * np.pi * (D0_mm * 1e-3 / 2.0)**3 * rho_ice
-    p0 = np.clip(
-        (rho_water - pms["rho_init"]) / (rho_water - rho_ice),
-        pms["p_min"], pms["p_max"],
-    )
-    state = np.array([
-        m0, pms["v0"], z0, T0_K, p0, pms["rho_init"], 0.0, x0, vx0,
-    ], dtype=float)
+    # Hielo seco con huecos de aire de masa despreciable.
+    rho_ice = pms["rho_ice"]
+    p0 = 1.0 - pms["rho_init"] / rho_ice if rho_ice > 0 else -1
+    if not (0 <= pms["p_min"] <= p0 <= pms["p_max"] < 1):
+        raise ValueError("Densidad inicial incompatible con la porosidad permitida")
+    if not np.isfinite(D0_mm) or D0_mm <= 0:
+        raise ValueError("Diámetro inicial inválido")
+    m0 = np.pi / 6 * (D0_mm * 1e-3)**3 * pms["rho_init"]
+    state = np.array([m0, pms["v0"], z0, T0_K, p0, x0, vx0], dtype=float)
+    resolved = hasattr(profile, "sample_xz")
 
-    def radius_from(state_local):
-        mass = max(float(state_local[0]), eps)
-        porosity = float(np.clip(state_local[4], pms["p_min"], pms["p_max"]))
-        rho_eff = (1.0 - porosity) * rho_ice + porosity * rho_water
-        return (3.0 * mass / (4.0 * np.pi * rho_eff + eps))**(1.0/3.0)
+    def environment(x, z, t):
+        z = max(float(z), profile.z_min)
+        if resolved:
+            return profile.sample_xz(x, z, t), 1., 0.
+        center = updraft_center_x_m + storm_motion_ms * t
+        factor = gaussian_updraft_factor(x, center, updraft_radius_m)
+        return (wind_profile.velocity(z), profile.w(z)*factor,
+                profile.temperature(z), profile.air_density(z),
+                profile.lwc(z)*factor), factor, center
+
+    def geometry(s):
+        phi = float(np.clip(s[4], pms["p_min"], pms["p_max"]))
+        rho = (1.0 - phi) * rho_ice
+        return phi, rho, np.cbrt(3 * max(s[0], eps) / (4 * np.pi * rho))
 
     def derivatives(s, _time):
-        m, vz, z, temp, porosity, density, memory, x, vx = s
+        m, vz, z, temp, porosity, x, vx = s
         m_safe = max(float(m), eps)
-        p_safe = float(np.clip(porosity, pms["p_min"], pms["p_max"]))
-        z_env = max(float(z), float(profile.z_min))
-        moving_center = (
-            updraft_center_x_m
-            + storm_motion_ms * _time
-        )
-        factor = gaussian_updraft_factor(
-            x,
-            moving_center,
-            updraft_radius_m,
-        )
-        w_air = float(profile.w(z_env)) * factor
-        lwc = float(profile.lwc(z_env)) * factor
-        temp_air = float(profile.temperature(z_env))
-        rho_air = float(profile.air_density(z_env))
-        wind = float(wind_profile.velocity(z_env))
-        rho_eff = (1.0 - p_safe) * rho_ice + p_safe * rho_water
-        radius = (3.0 * m_safe / (4.0 * np.pi * rho_eff + eps))**(1.0/3.0)
+        p_safe, rho_eff, radius = geometry(s)
+        (wind, w_air, temp_air, rho_air, lwc), _, _ = environment(x, z, _time)
+        relative_speed = np.hypot(vx - wind, vz - w_air)
         area = np.pi * radius**2
         surface = 4.0 * np.pi * radius**2
-        relative_z = vz - w_air
         r_mm = radius * 1000.0
         collection = np.clip(0.15 + 0.5*r_mm/(r_mm + 1.0), 0.05, 0.95)
-        if temp <= 273.15:
-            accretion = collection * area * lwc * abs(relative_z)
-        else:
+        # Sólo gotas sobreenfriadas. Conservar la fusión empírica previa.
+        accretion = 0.0
+        if temp <= 273.15 and temp_air < 273.15:
+            accretion = collection * area * lwc * relative_speed
+        elif temp > 273.15:
             accretion = -pms["k_melt"] * (temp - 273.15) * m_safe
-        erosion = pms["k_wind"] * rho_air * area * abs(relative_z) * erosion_factor
+        erosion = pms["k_wind"] * rho_air * area * relative_speed * 0.25
         dm = max(accretion - erosion, -m_safe)
         if dm > 0.0:
             compaction = pms["alpha_rim"] * (dm/(m_safe + eps)) * (
-                1.0 + abs(relative_z)/pms["v_scale"]
+                1.0 + relative_speed/pms["v_scale"]
             )
             dp = -compaction
         else:
@@ -269,23 +264,12 @@ def _simulate_coupled(
         dtemp = (
             pms["h_conv"] * surface * (temp_air - temp) + L_f * accretion
         ) / ((m_safe + eps) * pms["c_h"])
-        if abs(w_air) > 0.05:
-            dmemory = (1.0 - memory) / max(pms["tau_updraft"], 1.0)
-        else:
-            dmemory = -memory / max(pms["tau_updraft"], 1.0)
-        updraft_mass_factor = 1.0 / (1.0 + m_safe/max(m_scale, eps))
-        effective_updraft = w_air * updraft_mass_factor * (memory + 0.1)
-        re = rho_air * max(abs(relative_z), 1e-3) * 2.0*radius / mu
-        cd = drag_coefficient(re)
-        drag = 0.5 * cd * rho_air * area * relative_z * abs(relative_z)
-        lift = C_lift * rho_air * area * w_air**2
-        dvz = -pms["g"] + effective_updraft - drag/(m_safe + eps) + lift/(m_safe + eps)
-        target_density = (1.0 - p_safe)*rho_ice + p_safe*rho_water
-        drho = 0.3 * (target_density - density)
-        dvx = _horizontal_acceleration(
-            vx, wind, vz, w_air, m_safe, radius, rho_air,
-        )
-        return np.array([dm, dvz, vz, dtemp, dp, drho, dmemory, vx, dvx])
+        # El arrastre vectorial ya incorpora la corriente ascendente.
+        re = rho_air * max(relative_speed, 1e-3) * 2 * radius / mu
+        drag_rate = 0.5 * drag_coefficient(re) * rho_air * area * relative_speed / m_safe
+        dvz = -pms["g"] * (1 - rho_air/rho_eff) + drag_rate * (w_air - vz)
+        dvx = drag_rate * (wind - vx)
+        return np.array([dm, dvz, vz, dtemp, dp, vx, dvx])
 
     records = {
         key: []
@@ -304,48 +288,21 @@ def _simulate_coupled(
             "horizontal_wind",
             "updraft_factor",
             "vertical_air_velocity",
-            "updraft_center_x",
+            "updraft_center_x", "lwc_kgm3", "air_temperature_K",
         )
     }
 
     def record(time_value):
-        radius = radius_from(state)
-        z_env = max(
-            float(state[2]),
-            float(profile.z_min),
-        )
-
-        moving_center = (
-            updraft_center_x_m
-            + storm_motion_ms * time_value
-        )
-        factor = gaussian_updraft_factor(
-            state[7],
-            moving_center,
-            updraft_radius_m,
-        )
-
-        w_air = float(profile.w(z_env)) * factor
-        rho_air = float(profile.air_density(z_env))
-        relative_vertical_velocity = (
-            state[1] - w_air
-        )
-
-        reynolds = (
-            rho_air
-            * max(
-                abs(relative_vertical_velocity),
-                1e-3,
-            )
-            * 2.0
-            * radius
-            / mu
-        )
+        phi, density, radius = geometry(state)
+        fields, factor, moving_center = environment(state[5], state[2], time_value)
+        wind, w_air, temp_air, rho_air, lwc = fields
+        slip = np.hypot(state[6] - wind, state[1] - w_air)
+        reynolds = rho_air * max(slip, 1e-3) * 2 * radius / mu
         cd = drag_coefficient(reynolds)
         terminal = np.sqrt(
             2.0
             * max(state[0], eps)
-            * pms["g"]
+            * pms["g"] * (1 - rho_air/density)
             / (
                 rho_air
                 * np.pi
@@ -354,13 +311,13 @@ def _simulate_coupled(
                 + eps
             )
         )
-        cd = drag_coefficient(reynolds)
         values = {
+            "lwc_kgm3": lwc, "air_temperature_K": temp_air,
             "time": time_value, "mass": state[0], "radius": radius,
             "height": state[2], "velocity": state[1], "temperature": state[3],
-            "density": state[5], "porosity": state[4], "v_terminal": terminal,
-            "x": state[7], "vx": state[8],
-            "horizontal_wind": wind_profile.velocity(z_env),
+            "density": density, "porosity": phi, "v_terminal": terminal,
+            "x": state[5], "vx": state[6],
+            "horizontal_wind": wind,
                         "updraft_factor": factor,
             "vertical_air_velocity": w_air,
             "updraft_center_x": moving_center,
@@ -387,14 +344,15 @@ def _simulate_coupled(
                 )
             state[0] = max(state[0], eps)
             state[4] = np.clip(state[4], pms["p_min"], pms["p_max"])
-            state[5] = max(state[5], 1.0)
-            state[6] = np.clip(state[6], 0.0, 1.0)
             time += substep
             if state[2] <= profile.z_min:
                 break
         record(time)
     result = {key: np.asarray(value, dtype=float) for key, value in records.items()}
     result["D0_init"] = D0_mm
+    if resolved:
+        result["coupling"] = "cloudmodel_xz"
+        return result
     result["coupling"] = "two_way_finite_updraft"
     result["updraft_center_x_m"] = float(
         updraft_center_x_m
@@ -422,14 +380,17 @@ def simulate_trajectory_2d(
     storm_motion_ms: float = 0.0,
     **trajectory_kwargs,
 ):
-    """Simula una trayectoria 2D; un radio activa acoplamiento completo."""
-    if not isinstance(wind_profile, HorizontalWindProfile):
+    """Perfil vertical con radio opcional o corte sample_xz con wind_profile=None."""
+    if hasattr(profile, "sample_xz"):
+        if wind_profile is not None or updraft_radius_m is not None or storm_motion_ms or updraft_center_x_m:
+            raise ValueError("El corte aporta viento y movimiento. Usar wind_profile=None sin gaussiana.")
+    elif not isinstance(wind_profile, HorizontalWindProfile):
         raise TypeError("wind_profile debe ser HorizontalWindProfile.")
     if not np.isfinite(storm_motion_ms):
         raise ValueError(
             "storm_motion_ms debe ser finito."
         )
-    if updraft_radius_m is None:
+    if updraft_radius_m is None and not hasattr(profile, "sample_xz"):
         result = _simulate_one_way(
             profile, wind_profile, D0_mm, z0, T0_K, x0, vx0,
             max_horizontal_substep_s, trajectory_kwargs,
